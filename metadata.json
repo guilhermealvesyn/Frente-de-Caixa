@@ -1,0 +1,8 @@
+{
+  "name": "Frente de Caixa — PDV",
+  "description": "Sistema profissional de Frente de Caixa (PDV) para controle de abertura de caixa, catálogo de produtos e marcas e registro de vendas em loja física.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
