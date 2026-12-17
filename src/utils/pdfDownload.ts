@@ -75,3 +75,62 @@ export async function savePdfDocument(
   // 3. Desktop browser (Windows / Mac / Linux) and fallback
   triggerBlobDownload(blob, filename);
 }
+
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+export async function saveTextFileDocument(
+  content: string,
+  filename: string,
+  mimeType: string,
+  dialogTitle = 'Salvar arquivo de backup'
+): Promise<void> {
+  if (Capacitor.isNativePlatform()) {
+    const base64Data = utf8ToBase64(content);
+    const writeResult = await Filesystem.writeFile({
+      path: filename,
+      data: base64Data,
+      directory: Directory.Cache,
+      recursive: true,
+    });
+
+    await Share.share({
+      title: filename,
+      text: `Backup completo: ${filename}`,
+      url: writeResult.uri,
+      dialogTitle,
+    });
+    return;
+  }
+
+  const blob = new Blob([content], { type: mimeType });
+
+  if (
+    isAndroidOrMobileBrowser() &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function'
+  ) {
+    try {
+      const file = new File([blob], filename, { type: mimeType });
+      if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          title: filename,
+          files: [file],
+        });
+        return;
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        return;
+      }
+    }
+  }
+
+  triggerBlobDownload(blob, filename);
+}

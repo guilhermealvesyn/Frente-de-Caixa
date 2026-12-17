@@ -25,6 +25,8 @@ import {
   fetchSaleItemsForSales,
   finalizeSale,
   openCashRegister,
+  reorderBrands,
+  reorderProducts,
   subscribeBrands,
   subscribeCashMovementAudits,
   subscribeCashMovements,
@@ -335,6 +337,12 @@ function PosApplication() {
             }}
             onDeleteProduct={async (productId) => {
               await deleteProduct(productId);
+            }}
+            onReorderProducts={async (orderedProductIds) => {
+              await reorderProducts(orderedProductIds);
+            }}
+            onReorderBrands={async (orderedBrandIds) => {
+              await reorderBrands(orderedBrandIds);
             }}
             onFinalizeSale={async (
               cartItems: CartItem[],

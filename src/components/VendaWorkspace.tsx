@@ -1,8 +1,14 @@
-import { useMemo, useState } from 'react';
+import { type PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  ArrowUpToLine,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  GripVertical,
   LayoutGrid,
   List,
   Minus,
@@ -58,6 +64,8 @@ interface VendaWorkspaceProps {
     nextStatus: 'active' | 'inactive'
   ) => Promise<void>;
   onDeleteProduct: (productId: string) => Promise<void>;
+  onReorderProducts: (orderedProductIds: string[]) => Promise<void>;
+  onReorderBrands: (orderedBrandIds: string[]) => Promise<void>;
   onFinalizeSale: (
     cartItems: CartItem[],
     paymentMethod: PaymentMethod
@@ -72,6 +80,34 @@ interface BrandProductGroup {
   products: Product[];
 }
 
+const VIEW_MODE_STORAGE_KEY = 'frente_caixa_local_v1:catalogViewMode';
+
+function readStoredViewMode(): CatalogViewMode {
+  try {
+    return window.localStorage.getItem(VIEW_MODE_STORAGE_KEY) === 'grid'
+      ? 'grid'
+      : 'list';
+  } catch {
+    return 'list';
+  }
+}
+
+function moveArrayItem<T>(items: T[], fromIdx: number, toIdx: number): T[] {
+  if (
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= items.length ||
+    toIdx >= items.length ||
+    fromIdx === toIdx
+  ) {
+    return items;
+  }
+  const next = [...items];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
+}
+
 export function VendaWorkspace({
   products,
   brands,
@@ -84,16 +120,39 @@ export function VendaWorkspace({
   onUpdateProduct,
   onToggleProductStatus,
   onDeleteProduct,
+  onReorderProducts,
+  onReorderBrands,
   onFinalizeSale,
 }: VendaWorkspaceProps) {
   const [section, setSection] = useState<VendaSection>('pdv');
   const [searchTerm, setSearchTerm] = useState('');
   const [brandFilter, setBrandFilter] = useState<string>('ALL');
-  const [viewMode, setViewMode] = useState<CatalogViewMode>('list');
+  const [viewMode, setViewModeState] = useState<CatalogViewMode>(readStoredViewMode);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [isReordering, setIsReordering] = useState(false);
+  const [reorderError, setReorderError] = useState<string | null>(null);
+  const [savingOrder, setSavingOrder] = useState(false);
+
+  const [draggingState, setDraggingState] = useState<{
+    productId: string;
+    scopeKey: string;
+    initialOrder: string[];
+  } | null>(null);
+  const [previewOrderIds, setPreviewOrderIds] = useState<string[] | null>(null);
+  const previewOrderRef = useRef<string[] | null>(null);
+
   const [cart, setCart] = useState<CartItem[]>([]);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [lastReceipt, setLastReceipt] = useState<CompletedSaleReceipt | null>(null);
+
+  function setViewMode(mode: CatalogViewMode) {
+    setViewModeState(mode);
+    try {
+      window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
+    } catch {
+      // ignore storage quota errors on UI preference
+    }
+  }
 
   const activeProducts = useMemo(
     () => products.filter((p) => p.status === 'active'),
@@ -116,6 +175,14 @@ export function VendaWorkspace({
     });
   }, [activeProducts, searchTerm, brandFilter]);
 
+  const brandOrderMap = useMemo(() => {
+    const map = new Map<string, number>();
+    brands.forEach((b, index) => {
+      map.set(b.id, index);
+    });
+    return map;
+  }, [brands]);
+
   const groupedProducts = useMemo<BrandProductGroup[]>(() => {
     const byGroup = new Map<string, BrandProductGroup>();
 
@@ -137,9 +204,17 @@ export function VendaWorkspace({
     return Array.from(byGroup.values()).sort((a, b) => {
       if (a.key === 'NONE' && b.key !== 'NONE') return 1;
       if (b.key === 'NONE' && a.key !== 'NONE') return -1;
+      const orderA = brandOrderMap.get(a.key) ?? Number.MAX_SAFE_INTEGER;
+      const orderB = brandOrderMap.get(b.key) ?? Number.MAX_SAFE_INTEGER;
+      if (orderA !== orderB) return orderA - orderB;
       return a.label.localeCompare(b.label, 'pt-BR');
     });
-  }, [filteredSaleProducts]);
+  }, [filteredSaleProducts, brandOrderMap]);
+
+  const realBrandKeysInView = useMemo(
+    () => groupedProducts.filter((g) => g.key !== 'NONE').map((g) => g.key),
+    [groupedProducts]
+  );
 
   const cartTotals = useMemo(() => {
     const totalItems = cart.reduce((acc, item) => acc + item.quantity, 0);
@@ -157,6 +232,80 @@ export function VendaWorkspace({
     return map;
   }, [cart]);
 
+  useEffect(() => {
+    if (!draggingState) return;
+    const activeDrag = draggingState;
+
+    function handlePointerMove(ev: PointerEvent) {
+      if (ev.clientY < 96) {
+        window.scrollBy({ top: -16 });
+      } else if (ev.clientY > window.innerHeight - 96) {
+        window.scrollBy({ top: 16 });
+      }
+
+      const elements = document.elementsFromPoint(ev.clientX, ev.clientY);
+      let targetProductId: string | null = null;
+      for (const el of elements) {
+        if (!(el instanceof HTMLElement)) continue;
+        const elId = el.dataset.productReorderId;
+        const elScope = el.dataset.reorderScope;
+        if (elId && elScope === activeDrag.scopeKey) {
+          targetProductId = elId;
+          break;
+        }
+      }
+
+      if (!targetProductId || targetProductId === activeDrag.productId) {
+        return;
+      }
+
+      const currentOrder = previewOrderRef.current ?? activeDrag.initialOrder;
+      const fromIdx = currentOrder.indexOf(activeDrag.productId);
+      const toIdx = currentOrder.indexOf(targetProductId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+
+      const nextOrder = moveArrayItem(currentOrder, fromIdx, toIdx);
+      previewOrderRef.current = nextOrder;
+      setPreviewOrderIds(nextOrder);
+    }
+
+    async function handlePointerFinish() {
+      const finalOrder = previewOrderRef.current;
+      const changed =
+        finalOrder !== null &&
+        finalOrder.some((id, idx) => id !== activeDrag.initialOrder[idx]);
+
+      setDraggingState(null);
+      setPreviewOrderIds(null);
+      previewOrderRef.current = null;
+
+      if (changed && finalOrder) {
+        setReorderError(null);
+        setSavingOrder(true);
+        try {
+          await onReorderProducts(finalOrder);
+        } catch (err) {
+          setReorderError(
+            err instanceof Error
+              ? err.message
+              : 'Não foi possível salvar a nova ordem dos produtos.'
+          );
+        } finally {
+          setSavingOrder(false);
+        }
+      }
+    }
+
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
+    window.addEventListener('pointerup', handlePointerFinish);
+    window.addEventListener('pointercancel', handlePointerFinish);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerFinish);
+      window.removeEventListener('pointercancel', handlePointerFinish);
+    };
+  }, [draggingState, onReorderProducts]);
+
   function toggleGroupCollapsed(groupKey: string) {
     setCollapsedGroups((prev) => ({
       ...prev,
@@ -173,8 +322,97 @@ export function VendaWorkspace({
     setCollapsedGroups(next);
   }
 
+  function handleToggleReorderMode() {
+    setReorderError(null);
+    setIsReordering((prev) => {
+      const next = !prev;
+      if (next) {
+        setSearchTerm('');
+      }
+      return next;
+    });
+  }
+
+  function startProductDrag(
+    ev: ReactPointerEvent<HTMLButtonElement>,
+    productId: string,
+    scopeKey: string,
+    scopeProductIds: string[]
+  ) {
+    if (savingOrder) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    previewOrderRef.current = scopeProductIds;
+    setPreviewOrderIds(scopeProductIds);
+    setDraggingState({
+      productId,
+      scopeKey,
+      initialOrder: scopeProductIds,
+    });
+  }
+
+  async function handleMoveProduct(
+    scopeProductIds: string[],
+    fromIdx: number,
+    toIdx: number
+  ) {
+    const nextIds = moveArrayItem(scopeProductIds, fromIdx, toIdx);
+    if (nextIds === scopeProductIds) return;
+    setReorderError(null);
+    setSavingOrder(true);
+    try {
+      await onReorderProducts(nextIds);
+    } catch (err) {
+      setReorderError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível salvar a nova ordem dos produtos.'
+      );
+    } finally {
+      setSavingOrder(false);
+    }
+  }
+
+  async function handleMoveBrand(brandId: string, delta: -1 | 1) {
+    const idx = realBrandKeysInView.indexOf(brandId);
+    if (idx < 0) return;
+    const targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= realBrandKeysInView.length) return;
+    const nextBrandIds = moveArrayItem(realBrandKeysInView, idx, targetIdx);
+    setReorderError(null);
+    setSavingOrder(true);
+    try {
+      await onReorderBrands(nextBrandIds);
+    } catch (err) {
+      setReorderError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível salvar a nova ordem das marcas.'
+      );
+    } finally {
+      setSavingOrder(false);
+    }
+  }
+
+  function resolveScopedProducts(
+    scopeKey: string,
+    baseProducts: Product[]
+  ): Product[] {
+    if (
+      !draggingState ||
+      draggingState.scopeKey !== scopeKey ||
+      !previewOrderIds
+    ) {
+      return baseProducts;
+    }
+    const byId = new Map(baseProducts.map((p) => [p.id, p]));
+    return previewOrderIds
+      .map((id) => byId.get(id))
+      .filter((p): p is Product => Boolean(p));
+  }
+
   function handleAddToCart(product: Product) {
-    if (product.status !== 'active') return;
+    if (product.status !== 'active' || isReordering) return;
     setLastReceipt(null);
     setCart((prev) => {
       const existingIndex = prev.findIndex((i) => i.productId === product.id);
@@ -258,6 +496,270 @@ export function VendaWorkspace({
     groupedProducts.length > 0 &&
     groupedProducts.every((g) => Boolean(collapsedGroups[g.key]));
 
+  function renderCatalogItems(scopeKey: string, scopeProducts: Product[]) {
+    const orderedProducts = resolveScopedProducts(scopeKey, scopeProducts);
+    const scopeIds = orderedProducts.map((p) => p.id);
+
+    if (viewMode === 'list') {
+      return (
+        <div className="divide-y divide-[#E1E5EA] border-t border-[#E1E5EA]">
+          {orderedProducts.map((product, idx) => {
+            const qtyInCart = cartQuantityByProduct.get(product.id) || 0;
+            const isBeingDragged = draggingState?.productId === product.id;
+
+            return (
+              <div
+                key={product.id}
+                data-product-reorder-id={isReordering ? product.id : undefined}
+                data-reorder-scope={isReordering ? scopeKey : undefined}
+                className={`px-4 py-2.5 flex items-center justify-between gap-3 transition-colors ${
+                  isBeingDragged
+                    ? 'bg-[#EFF6FC] ring-2 ring-[#0078D4] relative z-10 shadow-sm'
+                    : qtyInCart > 0 && !isReordering
+                      ? 'bg-[#EFF6FC]/45'
+                      : 'hover:bg-[#FAFBFC]'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  {isReordering && (
+                    <button
+                      type="button"
+                      onPointerDown={(ev) =>
+                        startProductDrag(ev, product.id, scopeKey, scopeIds)
+                      }
+                      aria-label={`Arrastar para mover ${product.name}`}
+                      title="Segure e arraste para mover"
+                      className="w-9 h-9 rounded-md border border-[#E1E5EA] bg-[#FAFBFC] hover:bg-[#EFF6FC] hover:border-[#0078D4]/50 text-[#707070] hover:text-[#0078D4] flex items-center justify-center shrink-0 touch-none cursor-grab active:cursor-grabbing"
+                    >
+                      <GripVertical className="w-4 h-4" />
+                    </button>
+                  )}
+
+                  {isReordering && (
+                    <span className="text-xs font-mono-tabular font-semibold text-[#707070] w-6 text-right shrink-0">
+                      {idx + 1}.
+                    </span>
+                  )}
+
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-[#333333] truncate">
+                      {product.name}
+                    </p>
+                    {product.code && (
+                      <p className="text-xs text-[#707070] font-mono-tabular truncate">
+                        Cód. {product.code}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <span className="text-sm font-semibold text-[#333333] font-mono-tabular text-right min-w-[74px]">
+                    {formatBRL(product.price)}
+                  </span>
+
+                  {isReordering ? (
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={idx === 0 || savingOrder}
+                        onClick={() => handleMoveProduct(scopeIds, idx, 0)}
+                        aria-label={`Enviar ${product.name} para o topo`}
+                        title="Enviar para o primeiro lugar"
+                        className="w-9 h-9 rounded-md border border-[#E1E5EA] bg-white hover:bg-[#EFF6FC] hover:border-[#0078D4]/50 disabled:opacity-35 text-[#333333] hover:text-[#0078D4] flex items-center justify-center transition-colors cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        <ArrowUpToLine className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === 0 || savingOrder}
+                        onClick={() => handleMoveProduct(scopeIds, idx, idx - 1)}
+                        aria-label={`Mover ${product.name} para cima`}
+                        title="Mover uma posição para cima"
+                        className="w-9 h-9 rounded-md border border-[#E1E5EA] bg-white hover:bg-[#EFF6FC] hover:border-[#0078D4]/50 disabled:opacity-35 text-[#333333] hover:text-[#0078D4] flex items-center justify-center transition-colors cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        <ArrowUp className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === scopeIds.length - 1 || savingOrder}
+                        onClick={() => handleMoveProduct(scopeIds, idx, idx + 1)}
+                        aria-label={`Mover ${product.name} para baixo`}
+                        title="Mover uma posição para baixo"
+                        className="w-9 h-9 rounded-md border border-[#E1E5EA] bg-white hover:bg-[#EFF6FC] hover:border-[#0078D4]/50 disabled:opacity-35 text-[#333333] hover:text-[#0078D4] flex items-center justify-center transition-colors cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        <ArrowDown className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ) : qtyInCart > 0 ? (
+                    <div className="inline-flex items-center border border-[#0078D4]/40 rounded-md bg-white">
+                      <button
+                        type="button"
+                        onClick={() => handleDecrementFromCatalog(product.id)}
+                        aria-label={`Remover uma unidade de ${product.name}`}
+                        className="w-9 h-9 flex items-center justify-center text-[#0078D4] hover:bg-[#EFF6FC] rounded-l-md transition-colors cursor-pointer"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="w-8 text-center text-xs font-bold text-[#0078D4] font-mono-tabular select-none">
+                        {qtyInCart}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleAddToCart(product)}
+                        aria-label={`Adicionar mais uma unidade de ${product.name}`}
+                        className="w-9 h-9 flex items-center justify-center text-[#0078D4] hover:bg-[#EFF6FC] rounded-r-md transition-colors cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleAddToCart(product)}
+                      className="inline-flex items-center gap-1 px-3 py-2 rounded-md bg-[#0078D4] hover:bg-[#106EBE] text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Adicionar
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      );
+    }
+
+    return (
+      <div className="p-3.5 border-t border-[#E1E5EA] grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5">
+        {orderedProducts.map((product, idx) => {
+          const qtyInCart = cartQuantityByProduct.get(product.id) || 0;
+          const isBeingDragged = draggingState?.productId === product.id;
+
+          return (
+            <div
+              key={product.id}
+              data-product-reorder-id={isReordering ? product.id : undefined}
+              data-reorder-scope={isReordering ? scopeKey : undefined}
+              className={`border rounded-md p-3 flex flex-col justify-between gap-2.5 transition-colors ${
+                isBeingDragged
+                  ? 'bg-[#EFF6FC] border-[#0078D4] ring-2 ring-[#0078D4] shadow-sm'
+                  : qtyInCart > 0 && !isReordering
+                    ? 'bg-[#EFF6FC]/45 border-[#0078D4]/40'
+                    : 'bg-white border-[#E1E5EA] hover:border-[#0078D4]/50'
+              }`}
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                {isReordering && (
+                  <button
+                    type="button"
+                    onPointerDown={(ev) =>
+                      startProductDrag(ev, product.id, scopeKey, scopeIds)
+                    }
+                    aria-label={`Arrastar para mover ${product.name}`}
+                    title="Segure e arraste para mover"
+                    className="w-8 h-8 rounded border border-[#E1E5EA] bg-[#FAFBFC] hover:bg-[#EFF6FC] text-[#707070] hover:text-[#0078D4] flex items-center justify-center shrink-0 touch-none cursor-grab active:cursor-grabbing"
+                  >
+                    <GripVertical className="w-4 h-4" />
+                  </button>
+                )}
+
+                <div className="min-w-0 flex-1">
+                  <h3 className="text-sm font-medium text-[#333333] leading-snug line-clamp-2">
+                    {isReordering && (
+                      <span className="font-mono-tabular text-xs text-[#707070] mr-1.5">
+                        {idx + 1}.
+                      </span>
+                    )}
+                    {product.name}
+                  </h3>
+                  {product.code && (
+                    <p className="text-[11px] text-[#707070] font-mono-tabular mt-0.5 truncate">
+                      Cód. {product.code}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-[#E1E5EA] flex items-center justify-between gap-2">
+                <span className="text-sm font-bold text-[#333333] font-mono-tabular">
+                  {formatBRL(product.price)}
+                </span>
+
+                {isReordering ? (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={idx === 0 || savingOrder}
+                      onClick={() => handleMoveProduct(scopeIds, idx, 0)}
+                      aria-label={`Enviar ${product.name} para o topo`}
+                      title="Enviar para o primeiro lugar"
+                      className="w-8 h-8 rounded border border-[#E1E5EA] bg-white hover:bg-[#EFF6FC] disabled:opacity-35 text-[#333333] hover:text-[#0078D4] flex items-center justify-center cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <ArrowUpToLine className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === 0 || savingOrder}
+                      onClick={() => handleMoveProduct(scopeIds, idx, idx - 1)}
+                      aria-label={`Mover ${product.name} para cima`}
+                      title="Mover para antes"
+                      className="w-8 h-8 rounded border border-[#E1E5EA] bg-white hover:bg-[#EFF6FC] disabled:opacity-35 text-[#333333] hover:text-[#0078D4] flex items-center justify-center cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <ArrowUp className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === scopeIds.length - 1 || savingOrder}
+                      onClick={() => handleMoveProduct(scopeIds, idx, idx + 1)}
+                      aria-label={`Mover ${product.name} para baixo`}
+                      title="Mover para depois"
+                      className="w-8 h-8 rounded border border-[#E1E5EA] bg-white hover:bg-[#EFF6FC] disabled:opacity-35 text-[#333333] hover:text-[#0078D4] flex items-center justify-center cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <ArrowDown className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : qtyInCart > 0 ? (
+                  <div className="inline-flex items-center border border-[#0078D4]/40 rounded-md bg-white">
+                    <button
+                      type="button"
+                      onClick={() => handleDecrementFromCatalog(product.id)}
+                      aria-label={`Remover uma unidade de ${product.name}`}
+                      className="w-8 h-8 flex items-center justify-center text-[#0078D4] hover:bg-[#EFF6FC] rounded-l-md transition-colors cursor-pointer"
+                    >
+                      <Minus className="w-3 h-3" />
+                    </button>
+                    <span className="w-7 text-center text-xs font-bold text-[#0078D4] font-mono-tabular select-none">
+                      {qtyInCart}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleAddToCart(product)}
+                      aria-label={`Adicionar mais uma unidade de ${product.name}`}
+                      className="w-8 h-8 flex items-center justify-center text-[#0078D4] hover:bg-[#EFF6FC] rounded-r-md transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleAddToCart(product)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#0078D4] hover:bg-[#106EBE] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Adicionar
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white border border-[#E1E5EA] rounded-lg px-4 py-2.5 shadow-sm">
@@ -283,7 +785,10 @@ export function VendaWorkspace({
             type="button"
             role="tab"
             aria-selected={section === 'produtos'}
-            onClick={() => setSection('produtos')}
+            onClick={() => {
+              setIsReordering(false);
+              setSection('produtos');
+            }}
             className={`px-3.5 py-1.5 rounded text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               section === 'produtos'
                 ? 'bg-white text-[#0078D4] shadow-sm'
@@ -296,7 +801,10 @@ export function VendaWorkspace({
             type="button"
             role="tab"
             aria-selected={section === 'marcas'}
-            onClick={() => setSection('marcas')}
+            onClick={() => {
+              setIsReordering(false);
+              setSection('marcas');
+            }}
             className={`px-3.5 py-1.5 rounded text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               section === 'marcas'
                 ? 'bg-white text-[#0078D4] shadow-sm'
@@ -305,15 +813,6 @@ export function VendaWorkspace({
           >
             Marcas ({brands.length})
           </button>
-        </div>
-
-        <div className="text-xs text-[#707070] flex items-center gap-2 tabular-nums">
-          <span>{activeProducts.length} produtos ativos</span>
-          <span aria-hidden="true">·</span>
-          <span>
-            {cartTotals.totalItems}{' '}
-            {cartTotals.totalItems === 1 ? 'item no carrinho' : 'itens no carrinho'}
-          </span>
         </div>
       </div>
 
@@ -350,7 +849,7 @@ export function VendaWorkspace({
       {section === 'pdv' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           <div className="lg:col-span-8 bg-white border border-[#E1E5EA] rounded-lg shadow-sm overflow-hidden flex flex-col">
-            {/* Barra de pesquisa, filtro por marca e modo de exibição */}
+            {/* Barra de pesquisa, filtro por marca, visualização e ordenação */}
             <div className="p-4 border-b border-[#E1E5EA] space-y-3">
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
                 <div className="relative flex-1">
@@ -358,11 +857,16 @@ export function VendaWorkspace({
                   <input
                     type="text"
                     value={searchTerm}
+                    disabled={isReordering}
                     onChange={(e) => setSearchTerm(e.target.value)}
-                    placeholder="Pesquisar produto por nome, código ou marca..."
-                    className="w-full pl-9 pr-8 py-2 rounded-md border border-[#E1E5EA] bg-white text-sm text-[#333333] placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#0078D4]"
+                    placeholder={
+                      isReordering
+                        ? 'Conclua a ordenação para pesquisar...'
+                        : 'Pesquisar produto por nome, código ou marca...'
+                    }
+                    className="w-full pl-9 pr-8 py-2 rounded-md border border-[#E1E5EA] bg-white disabled:bg-[#F5F6F8] disabled:text-[#707070] text-sm text-[#333333] placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#0078D4]"
                   />
-                  {searchTerm && (
+                  {searchTerm && !isReordering && (
                     <button
                       type="button"
                       onClick={() => setSearchTerm('')}
@@ -378,7 +882,7 @@ export function VendaWorkspace({
                   aria-label="Filtrar produtos por marca"
                   value={brandFilter}
                   onChange={(e) => setBrandFilter(e.target.value)}
-                  className="sm:w-52 px-3 py-2 rounded-md border border-[#E1E5EA] bg-white text-sm text-[#333333] focus:outline-none focus:border-[#0078D4]"
+                  className="sm:w-44 px-3 py-2 rounded-md border border-[#E1E5EA] bg-white text-sm text-[#333333] focus:outline-none focus:border-[#0078D4]"
                 >
                   <option value="ALL">Todas as marcas</option>
                   <option value="NONE">{NO_BRAND_LABEL}</option>
@@ -389,37 +893,64 @@ export function VendaWorkspace({
                   ))}
                 </select>
 
-                <div
-                  role="group"
-                  aria-label="Modo de visualização do catálogo"
-                  className="inline-flex items-center p-0.5 bg-[#F5F6F8] rounded-md border border-[#E1E5EA] self-start sm:self-auto shrink-0"
-                >
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('list')}
-                    title="Exibição em lista compacta"
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      viewMode === 'list'
-                        ? 'bg-white text-[#0078D4] shadow-sm'
-                        : 'text-[#707070] hover:text-[#333333]'
-                    }`}
+                <div className="flex items-center gap-2 shrink-0">
+                  <div
+                    role="group"
+                    aria-label="Modo de visualização do catálogo"
+                    className="inline-flex items-center p-0.5 bg-[#F5F6F8] rounded-md border border-[#E1E5EA] shrink-0"
                   >
-                    <List className="w-3.5 h-3.5" />
-                    Lista
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('grid')}
-                    title="Exibição em grade"
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      viewMode === 'grid'
-                        ? 'bg-white text-[#0078D4] shadow-sm'
-                        : 'text-[#707070] hover:text-[#333333]'
-                    }`}
-                  >
-                    <LayoutGrid className="w-3.5 h-3.5" />
-                    Grade
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('list')}
+                      title="Exibição em lista compacta"
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        viewMode === 'list'
+                          ? 'bg-white text-[#0078D4] shadow-sm'
+                          : 'text-[#707070] hover:text-[#333333]'
+                      }`}
+                    >
+                      <List className="w-3.5 h-3.5" />
+                      Lista
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('grid')}
+                      title="Exibição em grade"
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        viewMode === 'grid'
+                          ? 'bg-white text-[#0078D4] shadow-sm'
+                          : 'text-[#707070] hover:text-[#333333]'
+                      }`}
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5" />
+                      Grade
+                    </button>
+                  </div>
+
+                  {activeProducts.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleToggleReorderMode}
+                      aria-pressed={isReordering}
+                      className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        isReordering
+                          ? 'bg-[#0078D4] hover:bg-[#106EBE] text-white font-semibold shadow-sm'
+                          : 'border border-[#E1E5EA] bg-white hover:bg-[#F5F6F8] text-[#525252] hover:text-[#333333] font-medium'
+                      }`}
+                    >
+                      {isReordering ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          Concluir
+                        </>
+                      ) : (
+                        <>
+                          <ArrowUpDown className="w-3.5 h-3.5 text-[#707070]" />
+                          Ordenar
+                        </>
+                      )}
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -434,7 +965,7 @@ export function VendaWorkspace({
                   <button
                     type="button"
                     onClick={handleExpandOrCollapseAll}
-                    className="text-xs font-medium text-[#0078D4] hover:underline cursor-pointer"
+                    className="text-xs font-medium text-[#0078D4] hover:underline whitespace-nowrap cursor-pointer"
                   >
                     {allCollapsed ? 'Expandir todas as marcas' : 'Recolher todas'}
                   </button>
@@ -442,7 +973,29 @@ export function VendaWorkspace({
               )}
             </div>
 
-            {/* Catálogo organizado por Marca */}
+            {isReordering && (
+              <div className="px-4 py-2.5 bg-[#EFF6FC] border-b border-[#0078D4]/20 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <p className="text-xs text-[#005A9E]">
+                  Segure e arraste pela alça ou clique nas setas para movimentar a ordem. A organização fica salva automaticamente entre os caixas.
+                </p>
+                {savingOrder && (
+                  <span className="text-xs font-medium text-[#0078D4] whitespace-nowrap">
+                    Salvando ordem...
+                  </span>
+                )}
+              </div>
+            )}
+
+            {reorderError && (
+              <div
+                role="alert"
+                className="px-4 py-2.5 bg-[#FEF2F2] border-b border-[#FECACA] text-xs font-medium text-[#B91C1C]"
+              >
+                {reorderError}
+              </div>
+            )}
+
+            {/* Catálogo */}
             {filteredSaleProducts.length === 0 ? (
               <div className="p-12 text-center">
                 <p className="text-sm font-semibold text-[#333333]">
@@ -470,15 +1023,22 @@ export function VendaWorkspace({
               <div className="divide-y divide-[#E1E5EA]">
                 {groupedProducts.map((group) => {
                   const isCollapsed = !isSearching && Boolean(collapsedGroups[group.key]);
+                  const realBrandIdx = realBrandKeysInView.indexOf(group.key);
+                  const canReorderBrand =
+                    isReordering &&
+                    brandFilter === 'ALL' &&
+                    group.key !== 'NONE' &&
+                    realBrandKeysInView.length > 1;
+
                   return (
                     <div key={group.key}>
-                      <button
-                        type="button"
-                        onClick={() => toggleGroupCollapsed(group.key)}
-                        aria-expanded={!isCollapsed}
-                        className="w-full px-4 py-2.5 bg-[#FAFBFC] hover:bg-[#F5F6F8] flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
+                      <div className="px-4 py-2.5 bg-[#FAFBFC] hover:bg-[#F5F6F8] flex items-center justify-between gap-3 transition-colors">
+                        <button
+                          type="button"
+                          onClick={() => toggleGroupCollapsed(group.key)}
+                          aria-expanded={!isCollapsed}
+                          className="flex-1 flex items-center gap-2 min-w-0 text-left cursor-pointer"
+                        >
                           {isCollapsed ? (
                             <ChevronRight className="w-4 h-4 text-[#707070] shrink-0" />
                           ) : (
@@ -491,144 +1051,39 @@ export function VendaWorkspace({
                             · {group.products.length}{' '}
                             {group.products.length === 1 ? 'item' : 'itens'}
                           </span>
-                        </div>
-                      </button>
+                        </button>
 
-                      {!isCollapsed && viewMode === 'list' && (
-                        <div className="divide-y divide-[#E1E5EA] border-t border-[#E1E5EA]">
-                          {group.products.map((product) => {
-                            const qtyInCart = cartQuantityByProduct.get(product.id) || 0;
-                            return (
-                              <div
-                                key={product.id}
-                                className={`px-4 py-2.5 flex items-center justify-between gap-3 transition-colors ${
-                                  qtyInCart > 0
-                                    ? 'bg-[#EFF6FC]/45'
-                                    : 'hover:bg-[#FAFBFC]'
-                                }`}
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <p className="text-sm font-medium text-[#333333] truncate">
-                                    {product.name}
-                                  </p>
-                                  {product.code && (
-                                    <p className="text-xs text-[#707070] font-mono-tabular">
-                                      Cód. {product.code}
-                                    </p>
-                                  )}
-                                </div>
+                        {canReorderBrand && (
+                          <div className="inline-flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={realBrandIdx <= 0 || savingOrder}
+                              onClick={() => handleMoveBrand(group.key, -1)}
+                              aria-label={`Mover marca ${group.label} para cima`}
+                              title="Subir marca"
+                              className="w-8 h-8 rounded border border-[#E1E5EA] bg-white hover:bg-[#EFF6FC] disabled:opacity-35 text-[#333333] hover:text-[#0078D4] flex items-center justify-center cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                realBrandIdx < 0 ||
+                                realBrandIdx >= realBrandKeysInView.length - 1 ||
+                                savingOrder
+                              }
+                              onClick={() => handleMoveBrand(group.key, 1)}
+                              aria-label={`Mover marca ${group.label} para baixo`}
+                              title="Descer marca"
+                              className="w-8 h-8 rounded border border-[#E1E5EA] bg-white hover:bg-[#EFF6FC] disabled:opacity-35 text-[#333333] hover:text-[#0078D4] flex items-center justify-center cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
 
-                                <div className="flex items-center gap-3 shrink-0">
-                                  <span className="text-sm font-semibold text-[#333333] font-mono-tabular text-right min-w-[78px]">
-                                    {formatBRL(product.price)}
-                                  </span>
-
-                                  {qtyInCart > 0 ? (
-                                    <div className="inline-flex items-center border border-[#0078D4]/40 rounded-md bg-white">
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDecrementFromCatalog(product.id)}
-                                        aria-label={`Remover uma unidade de ${product.name}`}
-                                        className="w-8 h-8 flex items-center justify-center text-[#0078D4] hover:bg-[#EFF6FC] rounded-l-md transition-colors cursor-pointer"
-                                      >
-                                        <Minus className="w-3.5 h-3.5" />
-                                      </button>
-                                      <span className="w-8 text-center text-xs font-bold text-[#0078D4] font-mono-tabular select-none">
-                                        {qtyInCart}
-                                      </span>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleAddToCart(product)}
-                                        aria-label={`Adicionar mais uma unidade de ${product.name}`}
-                                        className="w-8 h-8 flex items-center justify-center text-[#0078D4] hover:bg-[#EFF6FC] rounded-r-md transition-colors cursor-pointer"
-                                      >
-                                        <Plus className="w-3.5 h-3.5" />
-                                      </button>
-                                    </div>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleAddToCart(product)}
-                                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-[#0078D4] hover:bg-[#106EBE] text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
-                                    >
-                                      <Plus className="w-3.5 h-3.5" />
-                                      Adicionar
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {!isCollapsed && viewMode === 'grid' && (
-                        <div className="p-3.5 border-t border-[#E1E5EA] grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5">
-                          {group.products.map((product) => {
-                            const qtyInCart = cartQuantityByProduct.get(product.id) || 0;
-                            return (
-                              <div
-                                key={product.id}
-                                className={`border rounded-md p-3 flex flex-col justify-between gap-2.5 transition-colors ${
-                                  qtyInCart > 0
-                                    ? 'bg-[#EFF6FC]/45 border-[#0078D4]/40'
-                                    : 'bg-white border-[#E1E5EA] hover:border-[#0078D4]/50'
-                                }`}
-                              >
-                                <div className="min-w-0">
-                                  <h3 className="text-sm font-medium text-[#333333] leading-snug line-clamp-2">
-                                    {product.name}
-                                  </h3>
-                                  {product.code && (
-                                    <p className="text-[11px] text-[#707070] font-mono-tabular mt-0.5 truncate">
-                                      Cód. {product.code}
-                                    </p>
-                                  )}
-                                </div>
-
-                                <div className="pt-2 border-t border-[#E1E5EA] flex items-center justify-between gap-2">
-                                  <span className="text-sm font-bold text-[#333333] font-mono-tabular">
-                                    {formatBRL(product.price)}
-                                  </span>
-
-                                  {qtyInCart > 0 ? (
-                                    <div className="inline-flex items-center border border-[#0078D4]/40 rounded-md bg-white">
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDecrementFromCatalog(product.id)}
-                                        aria-label={`Remover uma unidade de ${product.name}`}
-                                        className="w-7 h-7 flex items-center justify-center text-[#0078D4] hover:bg-[#EFF6FC] rounded-l-md transition-colors cursor-pointer"
-                                      >
-                                        <Minus className="w-3 h-3" />
-                                      </button>
-                                      <span className="w-7 text-center text-xs font-bold text-[#0078D4] font-mono-tabular select-none">
-                                        {qtyInCart}
-                                      </span>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleAddToCart(product)}
-                                        aria-label={`Adicionar mais uma unidade de ${product.name}`}
-                                        className="w-7 h-7 flex items-center justify-center text-[#0078D4] hover:bg-[#EFF6FC] rounded-r-md transition-colors cursor-pointer"
-                                      >
-                                        <Plus className="w-3 h-3" />
-                                      </button>
-                                    </div>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleAddToCart(product)}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#0078D4] hover:bg-[#106EBE] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                                    >
-                                      <Plus className="w-3.5 h-3.5" />
-                                      Adicionar
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
+                      {!isCollapsed && renderCatalogItems(group.key, group.products)}
                     </div>
                   );
                 })}
@@ -658,6 +1113,7 @@ export function VendaWorkspace({
           onUpdateProduct={onUpdateProduct}
           onToggleStatus={onToggleProductStatus}
           onDeleteProduct={onDeleteProduct}
+          onReorderProducts={onReorderProducts}
         />
       )}
 

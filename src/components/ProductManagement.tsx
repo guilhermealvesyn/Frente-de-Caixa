@@ -1,6 +1,12 @@
-import { FormEvent, useMemo, useState } from 'react';
+import { FormEvent, type PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  ArrowUpToLine,
+  Check,
   Edit3,
+  GripVertical,
   Package,
   Power,
   Search,
@@ -39,6 +45,23 @@ interface ProductManagementProps {
   ) => Promise<void>;
   onToggleStatus: (productId: string, nextStatus: 'active' | 'inactive') => Promise<void>;
   onDeleteProduct: (productId: string) => Promise<void>;
+  onReorderProducts: (orderedProductIds: string[]) => Promise<void>;
+}
+
+function moveArrayItem<T>(items: T[], fromIdx: number, toIdx: number): T[] {
+  if (
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= items.length ||
+    toIdx >= items.length ||
+    fromIdx === toIdx
+  ) {
+    return items;
+  }
+  const next = [...items];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
 }
 
 export function ProductManagement({
@@ -48,10 +71,17 @@ export function ProductManagement({
   onUpdateProduct,
   onToggleStatus,
   onDeleteProduct,
+  onReorderProducts,
 }: ProductManagementProps) {
   const [searchTerm, setSearchTerm] = useState('');
   const [brandFilter, setBrandFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'active' | 'inactive'>('ALL');
+  const [isReordering, setIsReordering] = useState(false);
+  const [savingOrder, setSavingOrder] = useState(false);
+  const [draggingProductId, setDraggingProductId] = useState<string | null>(null);
+  const [dragInitialOrder, setDragInitialOrder] = useState<string[] | null>(null);
+  const [previewOrderIds, setPreviewOrderIds] = useState<string[] | null>(null);
+  const previewOrderRef = useRef<string[] | null>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
@@ -82,6 +112,120 @@ export function ProductManagement({
       return matchesQuery && matchesBrand && matchesStatus;
     });
   }, [products, searchTerm, brandFilter, statusFilter]);
+
+  const displayedProducts = useMemo(() => {
+    if (!draggingProductId || !previewOrderIds) {
+      return filteredProducts;
+    }
+    const byId = new Map(filteredProducts.map((p) => [p.id, p]));
+    return previewOrderIds
+      .map((id) => byId.get(id))
+      .filter((p): p is Product => Boolean(p));
+  }, [filteredProducts, draggingProductId, previewOrderIds]);
+
+  const displayedProductIds = useMemo(
+    () => displayedProducts.map((p) => p.id),
+    [displayedProducts]
+  );
+
+  useEffect(() => {
+    if (!draggingProductId || !dragInitialOrder) return;
+    const activeId = draggingProductId;
+    const initialOrder = dragInitialOrder;
+
+    function handlePointerMove(ev: PointerEvent) {
+      if (ev.clientY < 96) {
+        window.scrollBy({ top: -16 });
+      } else if (ev.clientY > window.innerHeight - 96) {
+        window.scrollBy({ top: 16 });
+      }
+
+      const elements = document.elementsFromPoint(ev.clientX, ev.clientY);
+      let targetId: string | null = null;
+      for (const el of elements) {
+        if (!(el instanceof HTMLElement)) continue;
+        const rowId = el.dataset.manageReorderId;
+        if (rowId) {
+          targetId = rowId;
+          break;
+        }
+      }
+
+      if (!targetId || targetId === activeId) return;
+      const currentOrder = previewOrderRef.current ?? initialOrder;
+      const fromIdx = currentOrder.indexOf(activeId);
+      const toIdx = currentOrder.indexOf(targetId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+
+      const nextOrder = moveArrayItem(currentOrder, fromIdx, toIdx);
+      previewOrderRef.current = nextOrder;
+      setPreviewOrderIds(nextOrder);
+    }
+
+    async function handlePointerFinish() {
+      const finalOrder = previewOrderRef.current;
+      const changed =
+        finalOrder !== null &&
+        finalOrder.some((id, idx) => id !== initialOrder[idx]);
+
+      setDraggingProductId(null);
+      setDragInitialOrder(null);
+      setPreviewOrderIds(null);
+      previewOrderRef.current = null;
+
+      if (changed && finalOrder) {
+        setActionError(null);
+        setSavingOrder(true);
+        try {
+          await onReorderProducts(finalOrder);
+        } catch (err) {
+          setActionError(
+            err instanceof Error
+              ? err.message
+              : 'Erro ao salvar a ordem dos produtos.'
+          );
+        } finally {
+          setSavingOrder(false);
+        }
+      }
+    }
+
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
+    window.addEventListener('pointerup', handlePointerFinish);
+    window.addEventListener('pointercancel', handlePointerFinish);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerFinish);
+      window.removeEventListener('pointercancel', handlePointerFinish);
+    };
+  }, [draggingProductId, dragInitialOrder, onReorderProducts]);
+
+  function startRowDrag(ev: ReactPointerEvent<HTMLButtonElement>, productId: string) {
+    if (savingOrder) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const initial = displayedProducts.map((p) => p.id);
+    previewOrderRef.current = initial;
+    setPreviewOrderIds(initial);
+    setDragInitialOrder(initial);
+    setDraggingProductId(productId);
+  }
+
+  async function handleMoveRow(fromIdx: number, toIdx: number) {
+    const nextIds = moveArrayItem(displayedProductIds, fromIdx, toIdx);
+    if (nextIds === displayedProductIds) return;
+    setActionError(null);
+    setSavingOrder(true);
+    try {
+      await onReorderProducts(nextIds);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Erro ao salvar a ordem dos produtos.'
+      );
+    } finally {
+      setSavingOrder(false);
+    }
+  }
 
   function openCreateModal() {
     setEditingProduct(null);
@@ -195,13 +339,47 @@ export function ProductManagement({
               {products.length === 1 ? 'produto cadastrado' : 'produtos cadastrados'} no catálogo
             </p>
           </div>
-          <button
-            type="button"
-            onClick={openCreateModal}
-            className="inline-flex items-center justify-center px-4 py-2.5 rounded-md bg-[#0078D4] hover:bg-[#106EBE] text-white text-sm font-semibold transition-colors shadow-sm whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            + ADICIONAR PRODUTO
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {products.length > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActionError(null);
+                  setIsReordering((prev) => {
+                    const next = !prev;
+                    if (next) setSearchTerm('');
+                    return next;
+                  });
+                }}
+                aria-pressed={isReordering}
+                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-md text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isReordering
+                    ? 'bg-[#0078D4] hover:bg-[#106EBE] text-white font-semibold shadow-sm'
+                    : 'border border-[#E1E5EA] bg-white hover:bg-[#F5F6F8] text-[#525252] hover:text-[#333333] font-medium'
+                }`}
+              >
+                {isReordering ? (
+                  <>
+                    <Check className="w-4 h-4" />
+                    CONCLUIR ORDEM
+                  </>
+                ) : (
+                  <>
+                    <ArrowUpDown className="w-4 h-4 text-[#707070]" />
+                    ORDENAR
+                  </>
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="inline-flex items-center justify-center px-4 py-2.5 rounded-md bg-[#0078D4] hover:bg-[#106EBE] text-white text-sm font-semibold transition-colors shadow-sm whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              + ADICIONAR PRODUTO
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-1">
@@ -210,9 +388,14 @@ export function ProductManagement({
             <input
               type="text"
               value={searchTerm}
+              disabled={isReordering}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Pesquisar produto por nome ou código..."
-              className="w-full pl-9 pr-3 py-2 rounded-md border border-[#E1E5EA] bg-white text-sm text-[#333333] placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#0078D4] focus:ring-2 focus:ring-[#0078D4]/15"
+              placeholder={
+                isReordering
+                  ? 'Conclua a ordenação para pesquisar...'
+                  : 'Pesquisar produto por nome ou código...'
+              }
+              className="w-full pl-9 pr-3 py-2 rounded-md border border-[#E1E5EA] bg-white disabled:bg-[#F5F6F8] disabled:text-[#707070] text-sm text-[#333333] placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#0078D4] focus:ring-2 focus:ring-[#0078D4]/15"
             />
           </div>
 
@@ -252,6 +435,19 @@ export function ProductManagement({
         </div>
       </div>
 
+      {isReordering && (
+        <div className="px-4 py-2.5 rounded-md bg-[#EFF6FC] border border-[#0078D4]/25 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <p className="text-xs text-[#005A9E]">
+            Segure e arraste pela alça ou use as setas para definir a ordem dos produtos. A mesma ordem fica salva automaticamente no Ponto de Venda.
+          </p>
+          {savingOrder && (
+            <span className="text-xs font-medium text-[#0078D4] whitespace-nowrap">
+              Salvando ordem...
+            </span>
+          )}
+        </div>
+      )}
+
       {actionError && (
         <div
           role="alert"
@@ -283,19 +479,49 @@ export function ProductManagement({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-[#E1E5EA] bg-[#FAFBFC] text-xs font-semibold text-[#707070]">
+                  {isReordering && <th className="py-3 px-4 w-20">Ordem</th>}
                   <th className="py-3 px-4">Produto</th>
                   <th className="py-3 px-4">Marca</th>
                   <th className="py-3 px-4">Código</th>
                   <th className="py-3 px-4 text-right">Preço de venda</th>
                   <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4 text-right">Ações</th>
+                  <th className="py-3 px-4 text-right">
+                    {isReordering ? 'Mover' : 'Ações'}
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E1E5EA] text-sm">
-                {filteredProducts.map((prod) => {
+                {displayedProducts.map((prod, idx) => {
                   const isActive = prod.status === 'active';
+                  const isBeingDragged = draggingProductId === prod.id;
                   return (
-                    <tr key={prod.id} className="hover:bg-[#FAFBFC] transition-colors">
+                    <tr
+                      key={prod.id}
+                      data-manage-reorder-id={isReordering ? prod.id : undefined}
+                      className={`transition-colors ${
+                        isBeingDragged
+                          ? 'bg-[#EFF6FC] ring-2 ring-[#0078D4] relative z-10'
+                          : 'hover:bg-[#FAFBFC]'
+                      }`}
+                    >
+                      {isReordering && (
+                        <td className="py-2.5 px-4">
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onPointerDown={(ev) => startRowDrag(ev, prod.id)}
+                              aria-label={`Arrastar para mover ${prod.name}`}
+                              title="Segure e arraste para mover"
+                              className="w-8 h-8 rounded border border-[#E1E5EA] bg-[#FAFBFC] hover:bg-[#EFF6FC] text-[#707070] hover:text-[#0078D4] flex items-center justify-center touch-none cursor-grab active:cursor-grabbing"
+                            >
+                              <GripVertical className="w-4 h-4" />
+                            </button>
+                            <span className="text-xs font-mono-tabular font-semibold text-[#707070]">
+                              {idx + 1}.
+                            </span>
+                          </div>
+                        </td>
+                      )}
                       <td className="py-3 px-4 font-medium text-[#333333]">
                         {prod.name}
                       </td>
@@ -318,35 +544,72 @@ export function ProductManagement({
                         </span>
                       </td>
                       <td className="py-3 px-4">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleToggle(prod)}
-                            title={isActive ? 'Desativar produto' : 'Ativar produto'}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[#E1E5EA] text-xs font-medium text-[#333333] hover:bg-[#F5F6F8] transition-colors cursor-pointer"
-                          >
-                            <Power className="w-3.5 h-3.5 text-[#707070]" />
-                            {isActive ? 'Desativar' : 'Ativar'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(prod)}
-                            aria-label={`Editar ${prod.name}`}
-                            title="Editar produto"
-                            className="p-1.5 rounded-md border border-[#E1E5EA] text-[#333333] hover:bg-[#F5F6F8] transition-colors cursor-pointer"
-                          >
-                            <Edit3 className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeletingProduct(prod)}
-                            aria-label={`Excluir ${prod.name}`}
-                            title="Excluir produto"
-                            className="p-1.5 rounded-md border border-[#E1E5EA] text-[#DC2626] hover:bg-[#FEF2F2] transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
+                        {isReordering ? (
+                          <div className="flex items-center justify-end gap-1">
+                            <button
+                              type="button"
+                              disabled={idx === 0 || savingOrder}
+                              onClick={() => handleMoveRow(idx, 0)}
+                              aria-label={`Enviar ${prod.name} para o topo`}
+                              title="Enviar para o primeiro lugar"
+                              className="w-8 h-8 rounded-md border border-[#E1E5EA] bg-white hover:bg-[#EFF6FC] disabled:opacity-35 text-[#333333] hover:text-[#0078D4] flex items-center justify-center cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              <ArrowUpToLine className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === 0 || savingOrder}
+                              onClick={() => handleMoveRow(idx, idx - 1)}
+                              aria-label={`Mover ${prod.name} para cima`}
+                              title="Subir"
+                              className="w-8 h-8 rounded-md border border-[#E1E5EA] bg-white hover:bg-[#EFF6FC] disabled:opacity-35 text-[#333333] hover:text-[#0078D4] flex items-center justify-center cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                idx === displayedProducts.length - 1 || savingOrder
+                              }
+                              onClick={() => handleMoveRow(idx, idx + 1)}
+                              aria-label={`Mover ${prod.name} para baixo`}
+                              title="Descer"
+                              className="w-8 h-8 rounded-md border border-[#E1E5EA] bg-white hover:bg-[#EFF6FC] disabled:opacity-35 text-[#333333] hover:text-[#0078D4] flex items-center justify-center cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleToggle(prod)}
+                              title={isActive ? 'Desativar produto' : 'Ativar produto'}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[#E1E5EA] text-xs font-medium text-[#333333] hover:bg-[#F5F6F8] transition-colors cursor-pointer"
+                            >
+                              <Power className="w-3.5 h-3.5 text-[#707070]" />
+                              {isActive ? 'Desativar' : 'Ativar'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(prod)}
+                              aria-label={`Editar ${prod.name}`}
+                              title="Editar produto"
+                              className="p-1.5 rounded-md border border-[#E1E5EA] text-[#333333] hover:bg-[#F5F6F8] transition-colors cursor-pointer"
+                            >
+                              <Edit3 className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeletingProduct(prod)}
+                              aria-label={`Excluir ${prod.name}`}
+                              title="Excluir produto"
+                              className="p-1.5 rounded-md border border-[#E1E5EA] text-[#DC2626] hover:bg-[#FEF2F2] transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );

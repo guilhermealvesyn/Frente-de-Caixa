@@ -84,6 +84,7 @@ export interface Brand {
   id: string;
   ownerId: string;
   name: string;
+  sortOrder?: number;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -97,6 +98,7 @@ export interface Product {
   price: number;
   code: string;
   status: 'active' | 'inactive';
+  sortOrder?: number;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }

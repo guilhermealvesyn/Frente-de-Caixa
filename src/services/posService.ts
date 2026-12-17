@@ -341,14 +341,47 @@ export async function openCashRegister(
   return toCashRegister(newRegister);
 }
 
+function sortByCustomOrder<T extends { name: string; sortOrder?: number }>(
+  items: T[]
+): T[] {
+  return [...items].sort((a, b) => {
+    const orderA =
+      typeof a.sortOrder === 'number' && Number.isFinite(a.sortOrder)
+        ? a.sortOrder
+        : Number.MAX_SAFE_INTEGER;
+    const orderB =
+      typeof b.sortOrder === 'number' && Number.isFinite(b.sortOrder)
+        ? b.sortOrder
+        : Number.MAX_SAFE_INTEGER;
+    if (orderA !== orderB) return orderA - orderB;
+    return a.name.localeCompare(b.name, 'pt-BR');
+  });
+}
+
+function getNextSortOrder<T extends { sortOrder?: number }>(
+  items: T[]
+): number | undefined {
+  let maxOrder = -1;
+  let hasCustomOrder = false;
+  for (const item of items) {
+    if (typeof item.sortOrder === 'number' && Number.isFinite(item.sortOrder)) {
+      hasCustomOrder = true;
+      if (item.sortOrder > maxOrder) {
+        maxOrder = item.sortOrder;
+      }
+    }
+  }
+  return hasCustomOrder ? maxOrder + 1 : undefined;
+}
+
 export function subscribeBrands(
   _uid: string,
   onData: (brands: Brand[]) => void
 ): () => void {
   return subscribeStorageKey(STORAGE_KEYS.BRANDS, () => {
-    const list = readJson<StoredBrand[]>(STORAGE_KEYS.BRANDS, [])
-      .map(toBrand)
-      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    const list = sortByCustomOrder(
+      readJson<StoredBrand[]>(STORAGE_KEYS.BRANDS, []).map(toBrand)
+    );
     onData(list);
   });
 }
@@ -358,9 +391,9 @@ export function subscribeProducts(
   onData: (products: Product[]) => void
 ): () => void {
   return subscribeStorageKey(STORAGE_KEYS.PRODUCTS, () => {
-    const list = readJson<StoredProduct[]>(STORAGE_KEYS.PRODUCTS, [])
-      .map(toProduct)
-      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    const list = sortByCustomOrder(
+      readJson<StoredProduct[]>(STORAGE_KEYS.PRODUCTS, []).map(toProduct)
+    );
     onData(list);
   });
 }
@@ -974,6 +1007,7 @@ export async function createBrand(uid: string, name: string): Promise<string> {
   const brandId = sanitizeId(generateFirestoreId('brd'));
   const now = createNowTimestamp();
   const brands = readJson<StoredBrand[]>(STORAGE_KEYS.BRANDS, []);
+  const nextSortOrder = getNextSortOrder(brands);
 
   writeJson(STORAGE_KEYS.BRANDS, [
     ...brands,
@@ -981,12 +1015,51 @@ export async function createBrand(uid: string, name: string): Promise<string> {
       id: brandId,
       ownerId: safeUid,
       name: cleanName,
+      ...(typeof nextSortOrder === 'number' ? { sortOrder: nextSortOrder } : {}),
       createdAt: now,
       updatedAt: now,
     },
   ]);
 
   return brandId;
+}
+
+export async function reorderBrands(orderedBrandIds: string[]): Promise<void> {
+  if (orderedBrandIds.length === 0) return;
+
+  const safeIds = orderedBrandIds.map((id) => sanitizeId(id));
+  const sorted = sortByCustomOrder(readJson<StoredBrand[]>(STORAGE_KEYS.BRANDS, []));
+  const byId = new Map(sorted.map((b) => [b.id, b]));
+  const scopedSet = new Set(safeIds.filter((id) => byId.has(id)));
+  if (scopedSet.size === 0) return;
+
+  const slots: number[] = [];
+  sorted.forEach((b, idx) => {
+    if (scopedSet.has(b.id)) {
+      slots.push(idx);
+    }
+  });
+
+  const orderedSubset = safeIds
+    .map((id) => byId.get(id))
+    .filter((b): b is StoredBrand => Boolean(b));
+
+  const merged = [...sorted];
+  slots.forEach((slotIdx, i) => {
+    const item = orderedSubset[i];
+    if (item) {
+      merged[slotIdx] = item;
+    }
+  });
+
+  const now = createNowTimestamp();
+  const normalized: StoredBrand[] = merged.map((b, idx) => ({
+    ...b,
+    sortOrder: idx,
+    updatedAt: scopedSet.has(b.id) ? now : b.updatedAt,
+  }));
+
+  writeJson(STORAGE_KEYS.BRANDS, normalized);
 }
 
 export async function updateBrand(
@@ -1077,6 +1150,7 @@ export async function createProduct(
   const productId = sanitizeId(generateFirestoreId('prd'));
   const now = createNowTimestamp();
   const products = readJson<StoredProduct[]>(STORAGE_KEYS.PRODUCTS, []);
+  const nextSortOrder = getNextSortOrder(products);
 
   writeJson(STORAGE_KEYS.PRODUCTS, [
     ...products,
@@ -1089,12 +1163,53 @@ export async function createProduct(
       price,
       code,
       status: input.status,
+      ...(typeof nextSortOrder === 'number' ? { sortOrder: nextSortOrder } : {}),
       createdAt: now,
       updatedAt: now,
     },
   ]);
 
   return productId;
+}
+
+export async function reorderProducts(orderedProductIds: string[]): Promise<void> {
+  if (orderedProductIds.length === 0) return;
+
+  const safeIds = orderedProductIds.map((id) => sanitizeId(id));
+  const sorted = sortByCustomOrder(
+    readJson<StoredProduct[]>(STORAGE_KEYS.PRODUCTS, [])
+  );
+  const byId = new Map(sorted.map((p) => [p.id, p]));
+  const scopedSet = new Set(safeIds.filter((id) => byId.has(id)));
+  if (scopedSet.size === 0) return;
+
+  const slots: number[] = [];
+  sorted.forEach((p, idx) => {
+    if (scopedSet.has(p.id)) {
+      slots.push(idx);
+    }
+  });
+
+  const orderedSubset = safeIds
+    .map((id) => byId.get(id))
+    .filter((p): p is StoredProduct => Boolean(p));
+
+  const merged = [...sorted];
+  slots.forEach((slotIdx, i) => {
+    const item = orderedSubset[i];
+    if (item) {
+      merged[slotIdx] = item;
+    }
+  });
+
+  const now = createNowTimestamp();
+  const normalized: StoredProduct[] = merged.map((p, idx) => ({
+    ...p,
+    sortOrder: idx,
+    updatedAt: scopedSet.has(p.id) ? now : p.updatedAt,
+  }));
+
+  writeJson(STORAGE_KEYS.PRODUCTS, normalized);
 }
 
 export async function updateProduct(
@@ -1277,4 +1392,175 @@ export async function finalizeSale(
     saleTimeBrasilia: timeStr,
     items: cartItems.map((i) => ({ ...i })),
   };
+}
+
+export interface LocalBackupPayload {
+  app: 'Frente de Caixa';
+  version: number;
+  exportedAtIso: string;
+  exportedAtBrasilia: string;
+  entries: Record<string, string>;
+}
+
+export interface LocalBackupSummary {
+  exportedAtBrasilia: string;
+  productsCount: number;
+  brandsCount: number;
+  salesCount: number;
+  closingsCount: number;
+  hasOpenRegister: boolean;
+}
+
+function summarizeBackupEntries(
+  entries: Record<string, string>,
+  exportedAtBrasilia: string
+): LocalBackupSummary {
+  const safeParseArray = (key: string): unknown[] => {
+    const raw = entries[key];
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  let hasOpenRegister = false;
+  const activeRaw = entries[STORAGE_KEYS.ACTIVE_REGISTER_ID];
+  if (activeRaw) {
+    try {
+      hasOpenRegister = Boolean(JSON.parse(activeRaw));
+    } catch {
+      hasOpenRegister = false;
+    }
+  }
+
+  return {
+    exportedAtBrasilia,
+    productsCount: safeParseArray(STORAGE_KEYS.PRODUCTS).length,
+    brandsCount: safeParseArray(STORAGE_KEYS.BRANDS).length,
+    salesCount: safeParseArray(STORAGE_KEYS.SALES).length,
+    closingsCount: safeParseArray(STORAGE_KEYS.CASH_CLOSINGS).length,
+    hasOpenRegister,
+  };
+}
+
+export function exportAllLocalDataBackup(): {
+  jsonText: string;
+  filename: string;
+  summary: LocalBackupSummary;
+} {
+  const entries: Record<string, string> = {};
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const key = window.localStorage.key(i);
+    if (key && key.startsWith(`${STORAGE_PREFIX}:`)) {
+      const value = window.localStorage.getItem(key);
+      if (value !== null) {
+        entries[key] = value;
+      }
+    }
+  }
+
+  const now = new Date();
+  const { dateStr, fullStr } = getBrasiliaDateTime(now);
+  const [dd = '01', mm = '01', yyyy = '2026'] = dateStr.split('/');
+
+  const payload: LocalBackupPayload = {
+    app: 'Frente de Caixa',
+    version: 1,
+    exportedAtIso: now.toISOString(),
+    exportedAtBrasilia: fullStr,
+    entries,
+  };
+
+  return {
+    jsonText: JSON.stringify(payload, null, 2),
+    filename: `backup-frente-de-caixa-${yyyy}-${mm}-${dd}.json`,
+    summary: summarizeBackupEntries(entries, fullStr),
+  };
+}
+
+export function parseAndValidateBackup(rawJsonText: string): {
+  payload: LocalBackupPayload;
+  summary: LocalBackupSummary;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJsonText);
+  } catch {
+    throw new Error('O arquivo selecionado não é um JSON válido.');
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Formato de arquivo de backup inválido.');
+  }
+
+  const obj = parsed as Partial<LocalBackupPayload>;
+  if (obj.app !== 'Frente de Caixa' || typeof obj.entries !== 'object' || !obj.entries) {
+    throw new Error(
+      'Este arquivo não pertence ao backup do aplicativo Frente de Caixa.'
+    );
+  }
+
+  const sanitizedEntries: Record<string, string> = {};
+  for (const [key, val] of Object.entries(obj.entries)) {
+    if (!key.startsWith(`${STORAGE_PREFIX}:`) || typeof val !== 'string') {
+      continue;
+    }
+    if (key !== `${STORAGE_PREFIX}:catalogViewMode` && key !== `${STORAGE_PREFIX}:catalogGroupByBrand`) {
+      try {
+        JSON.parse(val);
+      } catch {
+        throw new Error('O arquivo de backup contém dados corrompidos.');
+      }
+    }
+    sanitizedEntries[key] = val;
+  }
+
+  if (Object.keys(sanitizedEntries).length === 0) {
+    throw new Error('Nenhum dado do sistema foi encontrado neste arquivo de backup.');
+  }
+
+  const exportedAtBrasilia =
+    typeof obj.exportedAtBrasilia === 'string' && obj.exportedAtBrasilia.trim()
+      ? obj.exportedAtBrasilia
+      : 'Data não informada';
+
+  const payload: LocalBackupPayload = {
+    app: 'Frente de Caixa',
+    version: typeof obj.version === 'number' ? obj.version : 1,
+    exportedAtIso:
+      typeof obj.exportedAtIso === 'string' ? obj.exportedAtIso : new Date().toISOString(),
+    exportedAtBrasilia,
+    entries: sanitizedEntries,
+  };
+
+  return {
+    payload,
+    summary: summarizeBackupEntries(sanitizedEntries, exportedAtBrasilia),
+  };
+}
+
+export function restoreLocalDataBackup(payload: LocalBackupPayload): void {
+  const keysToRemove: string[] = [];
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const key = window.localStorage.key(i);
+    if (key && key.startsWith(`${STORAGE_PREFIX}:`)) {
+      keysToRemove.push(key);
+    }
+  }
+  for (const key of keysToRemove) {
+    window.localStorage.removeItem(key);
+  }
+
+  for (const [key, val] of Object.entries(payload.entries)) {
+    if (key.startsWith(`${STORAGE_PREFIX}:`) && typeof val === 'string') {
+      window.localStorage.setItem(key, val);
+    }
+  }
+
+  Object.values(STORAGE_KEYS).forEach((storageKey) => {
+    notifyStorageKey(storageKey);
+  });
 }

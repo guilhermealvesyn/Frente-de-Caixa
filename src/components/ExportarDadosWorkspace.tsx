@@ -1,9 +1,26 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Calendar, FileDown, RefreshCw, Search, X } from 'lucide-react';
-import { fetchMonthlyExportReport } from '../services/posService';
+import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Calendar,
+  CheckCircle2,
+  Download,
+  FileDown,
+  RefreshCw,
+  Search,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  exportAllLocalDataBackup,
+  fetchMonthlyExportReport,
+  LocalBackupPayload,
+  LocalBackupSummary,
+  parseAndValidateBackup,
+  restoreLocalDataBackup,
+} from '../services/posService';
 import { MonthlyExportReport } from '../types/pos';
 import { formatBRL, getBrasiliaDateTime } from '../utils/formatters';
 import { exportMonthlyToPdf } from '../utils/monthlyPdfExport';
+import { saveTextFileDocument } from '../utils/pdfDownload';
 
 interface ExportarDadosWorkspaceProps {
   uid: string;
@@ -23,6 +40,16 @@ export function ExportarDadosWorkspace({ uid }: ExportarDadosWorkspaceProps) {
   const [error, setError] = useState<string | null>(null);
   const [exportingPdf, setExportingPdf] = useState<boolean>(false);
   const [productQuery, setProductQuery] = useState<string>('');
+
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [backupSuccess, setBackupSuccess] = useState<string | null>(null);
+  const [pendingRestore, setPendingRestore] = useState<{
+    payload: LocalBackupPayload;
+    summary: LocalBackupSummary;
+    filename: string;
+  } | null>(null);
 
   const loadMonthlyReport = useCallback(
     async (monthIso: string) => {
@@ -91,6 +118,73 @@ export function ExportarDadosWorkspace({ uid }: ExportarDadosWorkspaceProps) {
       );
     } finally {
       setExportingPdf(false);
+    }
+  }
+
+  async function handleExportBackup() {
+    setBackupError(null);
+    setBackupSuccess(null);
+    setExportingBackup(true);
+    try {
+      const { jsonText, filename, summary } = exportAllLocalDataBackup();
+      await saveTextFileDocument(
+        jsonText,
+        filename,
+        'application/json',
+        'Salvar arquivo de backup'
+      );
+      setBackupSuccess(
+        `Backup gerado (${summary.productsCount} produtos, ${summary.salesCount} vendas, ${summary.closingsCount} fechamentos).`
+      );
+    } catch (err) {
+      setBackupError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível gerar o arquivo de backup.'
+      );
+    } finally {
+      setExportingBackup(false);
+    }
+  }
+
+  async function handleSelectBackupFile(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setBackupError(null);
+    setBackupSuccess(null);
+    try {
+      const rawText = await file.text();
+      const { payload, summary } = parseAndValidateBackup(rawText);
+      setPendingRestore({
+        payload,
+        summary,
+        filename: file.name,
+      });
+    } catch (err) {
+      setBackupError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível ler o arquivo de backup selecionado.'
+      );
+    }
+  }
+
+  function handleConfirmRestore() {
+    if (!pendingRestore) return;
+    setBackupError(null);
+    try {
+      restoreLocalDataBackup(pendingRestore.payload);
+      setPendingRestore(null);
+      window.location.reload();
+    } catch (err) {
+      setBackupError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao restaurar os dados do backup.'
+      );
+      setPendingRestore(null);
     }
   }
 
@@ -163,15 +257,6 @@ export function ExportarDadosWorkspace({ uid }: ExportarDadosWorkspaceProps) {
               )}
             </div>
           </div>
-
-          {report && (
-            <p className="text-xs text-[#707070] font-mono-tabular">
-              {report.closingsCount}{' '}
-              {report.closingsCount === 1
-                ? 'caixa fechado no mês'
-                : 'caixas fechados no mês'}
-            </p>
-          )}
         </div>
       </div>
 
@@ -491,6 +576,144 @@ export function ExportarDadosWorkspace({ uid }: ExportarDadosWorkspaceProps) {
             </div>
           </div>
         </section>
+      )}
+
+      {/* 4. BACKUP E RESTAURAÇÃO COMPLETA DOS DADOS */}
+      <section
+        aria-labelledby="export-backup-heading"
+        className="bg-white border border-[#E1E5EA] rounded-lg p-5 shadow-sm space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2
+              id="export-backup-heading"
+              className="text-base font-semibold text-[#333333]"
+            >
+              Backup e Restauração de Dados
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={handleSelectBackupFile}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={handleExportBackup}
+              disabled={exportingBackup}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-md border border-[#E1E5EA] bg-white hover:bg-[#F5F6F8] disabled:opacity-60 text-xs font-medium text-[#525252] hover:text-[#333333] transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-4 h-4 text-[#707070]" />
+              {exportingBackup ? 'Gerando backup...' : 'Salvar Backup'}
+            </button>
+            <button
+              type="button"
+              onClick={() => backupInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-md border border-[#E1E5EA] bg-white hover:bg-[#F5F6F8] text-xs font-medium text-[#525252] hover:text-[#333333] transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Upload className="w-4 h-4 text-[#707070]" />
+              Restaurar Backup
+            </button>
+          </div>
+        </div>
+
+        {backupError && (
+          <div
+            role="alert"
+            className="bg-[#FEF2F2] border border-[#FECACA] rounded-md px-4 py-3 text-xs font-medium text-[#B91C1C]"
+          >
+            {backupError}
+          </div>
+        )}
+
+        {backupSuccess && (
+          <div
+            role="status"
+            className="bg-[#F0FDF4] border border-[#BBF7D0] rounded-md px-4 py-3 flex items-center gap-2 text-xs font-medium text-[#166534]"
+          >
+            <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" />
+            <span>{backupSuccess}</span>
+          </div>
+        )}
+      </section>
+
+      {pendingRestore && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="restore-backup-title"
+          className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[1px] flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md bg-white border border-[#E1E5EA] rounded-lg shadow-lg overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#E1E5EA] flex items-center justify-between">
+              <h3 id="restore-backup-title" className="text-base font-semibold text-[#333333]">
+                Confirmar Restauração de Backup
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPendingRestore(null)}
+                aria-label="Cancelar restauração"
+                className="p-1.5 rounded-md text-[#707070] hover:text-[#333333] hover:bg-[#F5F6F8] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <p className="text-sm text-[#333333] leading-relaxed">
+                Deseja restaurar o arquivo{' '}
+                <strong className="font-mono-tabular break-all">
+                  {pendingRestore.filename}
+                </strong>
+                ? Os dados atuais salvos neste aparelho serão substituídos pelos registros do backup.
+              </p>
+
+              <div className="bg-[#FAFBFC] border border-[#E1E5EA] rounded-md p-3.5 space-y-1.5 text-xs text-[#333333] font-mono-tabular">
+                <div className="flex items-center justify-between">
+                  <span className="text-[#707070]">Gerado em:</span>
+                  <span>{pendingRestore.summary.exportedAtBrasilia}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#707070]">Produtos:</span>
+                  <span className="font-semibold">{pendingRestore.summary.productsCount}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#707070]">Marcas:</span>
+                  <span className="font-semibold">{pendingRestore.summary.brandsCount}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#707070]">Vendas:</span>
+                  <span className="font-semibold">{pendingRestore.summary.salesCount}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#707070]">Fechamentos:</span>
+                  <span className="font-semibold">{pendingRestore.summary.closingsCount}</span>
+                </div>
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-3 border-t border-[#E1E5EA]">
+                <button
+                  type="button"
+                  onClick={() => setPendingRestore(null)}
+                  className="px-4 py-2 rounded-md border border-[#E1E5EA] text-sm font-medium text-[#333333] hover:bg-[#F5F6F8] cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmRestore}
+                  className="px-4 py-2 rounded-md bg-[#0078D4] hover:bg-[#106EBE] text-white text-sm font-semibold transition-colors cursor-pointer"
+                >
+                  Confirmar Restauração
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

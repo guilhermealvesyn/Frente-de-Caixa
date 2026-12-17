@@ -153,12 +153,11 @@ export function HistoricoWorkspace({ uid }: HistoricoWorkspaceProps) {
               <h1 className="text-lg font-semibold text-[#333333]">
                 Histórico de Caixas Fechados
               </h1>
-              <p className="text-xs text-[#707070] font-mono-tabular">
-                {filteredClosings.length}{' '}
-                {filteredClosings.length === 1 ? 'fechamento encontrado' : 'fechamentos encontrados'}
-                {filteredClosings.length > 0 &&
-                  ` · Total vendido no período: ${formatBRL(periodTotalRevenue)}`}
-              </p>
+              {filteredClosings.length > 0 && (
+                <p className="text-xs text-[#707070] font-mono-tabular">
+                  Total vendido no período: {formatBRL(periodTotalRevenue)}
+                </p>
+              )}
             </div>
           </div>
 
